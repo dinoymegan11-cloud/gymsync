@@ -51,6 +51,7 @@ define('MAIL_PASSWORD', getenv('MAIL_PASSWORD') !== false ? (string) getenv('MAI
 define('MAIL_FROM_ADDRESS', env_value('MAIL_FROM_ADDRESS'));
 define('MAIL_FROM_NAME', env_value('MAIL_FROM_NAME', APP_NAME));
 define('MAIL_TIMEOUT', max(1, (int) env_value('MAIL_TIMEOUT', '10')));
+define('RESEND_API_KEY', env_value('RESEND_API_KEY'));
 define('APP_URL', rtrim(env_value('APP_URL'), '/'));
 
 date_default_timezone_set(APP_TIMEZONE);
