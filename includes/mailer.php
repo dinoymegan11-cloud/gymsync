@@ -22,9 +22,14 @@ function mail_from_name(): string
     return trim($name) !== '' ? trim($name) : APP_NAME;
 }
 
+function mailersend_is_configured(): bool
+{
+    return defined('MAILERSEND_API_KEY') && MAILERSEND_API_KEY !== '' && mail_from_address() !== '';
+}
+
 function mail_is_configured(): bool
 {
-    return MAIL_HOST !== '' && MAIL_PORT > 0 && mail_from_address() !== '';
+    return mailersend_is_configured() || (MAIL_HOST !== '' && MAIL_PORT > 0 && mail_from_address() !== '');
 }
 
 function mail_encode_header(string $value): string
@@ -166,6 +171,59 @@ function smtp_send(string $fromAddress, string $toAddress, string $message): voi
     }
 }
 
+function mailersend_send(string $fromAddress, string $toAddress, string $toName, string $subject, string $htmlBody, string $textBody): void
+{
+    $payload = json_encode([
+        'from' => ['email' => $fromAddress, 'name' => mail_from_name()],
+        'to' => [['email' => $toAddress, 'name' => trim($toName) !== '' ? trim($toName) : $toAddress]],
+        'subject' => $subject,
+        'html' => $htmlBody,
+        'text' => $textBody,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+    if ($payload === false) {
+        throw new RuntimeException('Could not encode the email payload.');
+    }
+
+    $context = stream_context_create([
+        'http' => [
+            'method' => 'POST',
+            'header' => "Authorization: Bearer " . MAILERSEND_API_KEY . "\r\nContent-Type: application/json\r\nAccept: application/json\r\n",
+            'content' => $payload,
+            'ignore_errors' => true,
+            'timeout' => MAIL_TIMEOUT,
+        ],
+        'ssl' => [
+            'verify_peer' => true,
+            'verify_peer_name' => true,
+        ],
+    ]);
+
+    $response = @file_get_contents('https://api.mailersend.com/v1/email', false, $context);
+    $statusLine = $http_response_header[0] ?? '';
+    $statusCode = (int) (preg_match('#\s(\d{3})\s#', $statusLine, $matches) ? $matches[1] : 0);
+
+    if ($response === false) {
+        $error = error_get_last()['message'] ?? 'Unknown error';
+        throw new RuntimeException('Could not contact the MailerSend API: ' . $error);
+    }
+
+    if ($statusCode < 200 || $statusCode >= 300) {
+        $decoded = json_decode($response, true);
+        $detail = is_array($decoded) ? (string) ($decoded['message'] ?? $response) : $response;
+        if (is_array($decoded) && isset($decoded['errors']) && is_array($decoded['errors'])) {
+            $parts = [];
+            foreach ($decoded['errors'] as $field => $messages) {
+                $parts[] = $field . ': ' . implode(', ', (array) $messages);
+            }
+            if ($parts !== []) {
+                $detail .= ' (' . implode('; ', $parts) . ')';
+            }
+        }
+        throw new RuntimeException('MailerSend API rejected the email: ' . trim((string) $detail));
+    }
+}
+
 function send_test_email(string $toEmail, string $toName = ''): array
 {
     $gymName = (string) setting('gym_name', APP_NAME);
@@ -219,34 +277,38 @@ function deliver_email(string $toEmail, string $toName, string $subject, string 
     }
 
     if (!mail_is_configured()) {
-        return ['ok' => false, 'skipped' => false, 'error' => 'SMTP is not configured. Set MAIL_HOST and MAIL_FROM_ADDRESS in .env.'];
+        return ['ok' => false, 'skipped' => false, 'error' => 'Email is not configured. Set MAILERSEND_API_KEY (recommended on Railway) or SMTP settings in .env.'];
     }
 
-    $boundary = 'gymsync_' . bin2hex(random_bytes(12));
-    $headers = [
-        'From: ' . mail_encode_header(mail_from_name()) . ' <' . $fromAddress . '>',
-        'Reply-To: ' . mail_encode_header(mail_from_name()) . ' <' . $fromAddress . '>',
-        'To: ' . mail_encode_header($toName) . ' <' . $toEmail . '>',
-        'Subject: ' . mail_encode_header($subject),
-        'Date: ' . date(DATE_RFC2822),
-        'MIME-Version: 1.0',
-        'Content-Type: multipart/alternative; boundary="' . $boundary . '"',
-        'Auto-Submitted: auto-generated',
-    ];
-
-    $message = implode("\r\n", $headers) . "\r\n\r\n";
-    $message .= '--' . $boundary . "\r\n";
-    $message .= "Content-Type: text/plain; charset=UTF-8\r\n";
-    $message .= "Content-Transfer-Encoding: base64\r\n\r\n";
-    $message .= mail_base64_body($textBody) . "\r\n";
-    $message .= '--' . $boundary . "\r\n";
-    $message .= "Content-Type: text/html; charset=UTF-8\r\n";
-    $message .= "Content-Transfer-Encoding: base64\r\n\r\n";
-    $message .= mail_base64_body($htmlBody) . "\r\n";
-    $message .= '--' . $boundary . "--\r\n";
-
     try {
-        smtp_send($fromAddress, $toEmail, $message);
+        if (mailersend_is_configured()) {
+            mailersend_send($fromAddress, $toEmail, $toName, $subject, $htmlBody, $textBody);
+        } else {
+            $boundary = 'gymsync_' . bin2hex(random_bytes(12));
+            $headers = [
+                'From: ' . mail_encode_header(mail_from_name()) . ' <' . $fromAddress . '>',
+                'Reply-To: ' . mail_encode_header(mail_from_name()) . ' <' . $fromAddress . '>',
+                'To: ' . mail_encode_header($toName) . ' <' . $toEmail . '>',
+                'Subject: ' . mail_encode_header($subject),
+                'Date: ' . date(DATE_RFC2822),
+                'MIME-Version: 1.0',
+                'Content-Type: multipart/alternative; boundary="' . $boundary . '"',
+                'Auto-Submitted: auto-generated',
+            ];
+
+            $message = implode("\r\n", $headers) . "\r\n\r\n";
+            $message .= '--' . $boundary . "\r\n";
+            $message .= "Content-Type: text/plain; charset=UTF-8\r\n";
+            $message .= "Content-Transfer-Encoding: base64\r\n\r\n";
+            $message .= mail_base64_body($textBody) . "\r\n";
+            $message .= '--' . $boundary . "\r\n";
+            $message .= "Content-Type: text/html; charset=UTF-8\r\n";
+            $message .= "Content-Transfer-Encoding: base64\r\n\r\n";
+            $message .= mail_base64_body($htmlBody) . "\r\n";
+            $message .= '--' . $boundary . "--\r\n";
+
+            smtp_send($fromAddress, $toEmail, $message);
+        }
 
         return ['ok' => true, 'skipped' => false, 'error' => null];
     } catch (Throwable $exception) {
